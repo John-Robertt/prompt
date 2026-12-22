@@ -4,9 +4,10 @@
 Responsibilities (strictly mechanical):
 - `check`: Probe local `codex` binary/version, 3-state Git status, and model source.
 - `run`: Execute `codex exec` in a fresh session directory with explicit `--sandbox`,
-  optional `--effort`/`--ephemeral`/`--worktree`/`--model`/`--timeout`, process-group
+  optional `--effort`/`--worktree`/`--model`/`--timeout`, process-group
   timeout cleanup, lossless Git worktree detection, strict completion-event checking,
-  and atomic `meta.json` persistence.
+  timeout/progress diagnostics, and atomic `meta.json` persistence (always preserving
+  `thread_id` so interrupted or timed-out sessions can be inspected and resumed).
 - `resume`: Execute `codex exec -s <sandbox> [-C <cwd>] resume ... -- <thread_id> -`
   with directory locking, isolated per-attempt logs, and failure-safe session identity.
 
@@ -228,8 +229,6 @@ def _load_meta(meta_path: Path) -> tuple[dict[str, Any], bool]:
             val = data[key]
             if isinstance(val, bool) or not isinstance(val, int) or val < 0:
                 _fail(f"Invalid meta.json ({meta_path}): '{key}' must be a non-negative integer.")
-    if "ephemeral" in data and not isinstance(data["ephemeral"], bool):
-        _fail(f"Invalid meta.json ({meta_path}): 'ephemeral' must be a boolean.")
     for key in ("cwd", "thread_id", "model", "effort", "sandbox"):
         if key in data and data[key] is not None and not isinstance(data[key], str):
             _fail(f"Invalid meta.json ({meta_path}): '{key}' must be a string or null.")
@@ -240,11 +239,21 @@ def _load_meta(meta_path: Path) -> tuple[dict[str, Any], bool]:
     return data, True
 
 
+def _truncate_preview(text: str, limit: int = 300) -> str:
+    compact = " ".join(text.split())
+    if len(compact) <= limit:
+        return compact
+    return compact[: limit - 3] + "..."
+
+
 def _parse_events(events_path: Path) -> dict[str, Any]:
     thread_id: str | None = None
     usage: dict[str, Any] | None = None
     errors: list[str] = []
     last_agent_message: str | None = None
+    last_event_type: str | None = None
+    pending_commands: dict[str, str] = {}
+    completed_commands = 0
     event_count = 0
     bad_lines = 0
     turn_completed = False
@@ -256,6 +265,9 @@ def _parse_events(events_path: Path) -> dict[str, Any]:
             "usage": None,
             "errors": [],
             "last_agent_message": None,
+            "last_event_type": None,
+            "pending_commands": [],
+            "completed_commands": 0,
             "event_count": 0,
             "bad_lines": 0,
             "turn_completed": False,
@@ -278,6 +290,8 @@ def _parse_events(events_path: Path) -> dict[str, Any]:
 
             event_count += 1
             ev_type = ev.get("type")
+            if isinstance(ev_type, str):
+                last_event_type = ev_type
 
             raw_tid = ev.get("thread_id")
             if isinstance(raw_tid, str) and raw_tid.strip():
@@ -300,10 +314,20 @@ def _parse_events(events_path: Path) -> dict[str, Any]:
                         msg = err_obj
                 if msg:
                     errors.append(str(msg))
+            elif ev_type == "item.started" and isinstance(ev.get("item"), dict):
+                item = ev["item"]
+                if item.get("type") == "command_execution":
+                    item_id = str(item.get("id") or f"cmd_{event_count}")
+                    cmd_text = str(item.get("command") or "")
+                    pending_commands[item_id] = _truncate_preview(cmd_text, 240)
             elif ev_type == "item.completed" and isinstance(ev.get("item"), dict):
                 item = ev["item"]
                 item_type = item.get("type")
-                if item_type == "error" and item.get("message"):
+                if item_type == "command_execution":
+                    item_id = str(item.get("id") or "")
+                    pending_commands.pop(item_id, None)
+                    completed_commands += 1
+                elif item_type == "error" and item.get("message"):
                     errors.append(str(item["message"]))
                 elif item_type == "agent_message" and isinstance(item.get("text"), str):
                     last_agent_message = item["text"]
@@ -313,6 +337,9 @@ def _parse_events(events_path: Path) -> dict[str, Any]:
         "usage": usage,
         "errors": errors,
         "last_agent_message": last_agent_message,
+        "last_event_type": last_event_type,
+        "pending_commands": list(pending_commands.values()),
+        "completed_commands": completed_commands,
         "event_count": event_count,
         "bad_lines": bad_lines,
         "turn_completed": turn_completed,
@@ -400,7 +427,17 @@ def _execute_codex(
         _fail(f"Failed to open log files for execution: {exc}")
 
     duration_sec = round(time.monotonic() - start, 2)
+    end_wall = time.time()
     parsed = _parse_events(events_path)
+    idle_since_last_event_sec: float | None = None
+    if parsed["event_count"] > 0 and events_path.is_file():
+        try:
+            idle_since_last_event_sec = round(max(0.0, end_wall - events_path.stat().st_mtime), 2)
+        except OSError:
+            idle_since_last_event_sec = None
+    elif duration_sec > 0:
+        idle_since_last_event_sec = duration_sec
+
     errors = list(parsed["errors"])
     if spawn_error:
         errors.append(spawn_error)
@@ -424,6 +461,17 @@ def _execute_codex(
         _atomic_write_text(report_path, parsed["last_agent_message"])
         report_source = "event_fallback"
 
+    diagnostics = {
+        "event_count": parsed["event_count"],
+        "completed_commands": parsed["completed_commands"],
+        "last_event_type": parsed["last_event_type"],
+        "pending_commands": parsed["pending_commands"],
+        "last_agent_message_preview": (
+            _truncate_preview(parsed["last_agent_message"], 300) if parsed["last_agent_message"] else None
+        ),
+        "idle_since_last_event_sec": idle_since_last_event_sec,
+    }
+
     return {
         "ok": completed_ok,
         "exit_code": exit_code,
@@ -437,6 +485,7 @@ def _execute_codex(
         "turn_completed": parsed["turn_completed"],
         "turn_failed": parsed["turn_failed"],
         "report_source": report_source,
+        "diagnostics": diagnostics,
     }
 
 
@@ -450,7 +499,6 @@ def _build_exec_cmd(
     skip_git_repo_check: bool,
     report_path: Path,
     subcommand: str | None = None,
-    ephemeral: bool = False,
     worktree: bool = False,
     thread_id: str | None = None,
 ) -> list[str]:
@@ -469,8 +517,6 @@ def _build_exec_cmd(
         cmd.extend(["--json", "-o", str(report_path), "--", thread_id or "", "-"])
         return cmd
 
-    if ephemeral:
-        cmd.append("--ephemeral")
     if worktree:
         cmd.append("--worktree")
     if skip_git_repo_check:
@@ -538,9 +584,6 @@ def cmd_run(args: argparse.Namespace) -> int:
     if not cwd.is_dir():
         _fail(f"Working directory does not exist: {cwd}")
 
-    if args.worktree and args.ephemeral:
-        _fail("--worktree cannot be combined with --ephemeral.")
-
     git_status, git_root, git_error = _detect_git(cwd)
     if git_status == "error":
         _fail(f"Git repository detection failed for {cwd}: {git_error}")
@@ -590,7 +633,6 @@ def cmd_run(args: argparse.Namespace) -> int:
             effort=args.effort,
             skip_git_repo_check=(git_status == "not_git"),
             report_path=report_path,
-            ephemeral=bool(args.ephemeral),
             worktree=bool(args.worktree),
         )
 
@@ -629,7 +671,7 @@ def cmd_run(args: argparse.Namespace) -> int:
 
         ok = bool(res["ok"])
         persisted_thread_id: str | None = None
-        if not args.ephemeral and res["thread_id"]:
+        if res["thread_id"]:
             persisted_thread_id = res["thread_id"]
             _atomic_write_text(out_dir / "thread_id.txt", persisted_thread_id + "\n")
 
@@ -640,7 +682,6 @@ def cmd_run(args: argparse.Namespace) -> int:
             "is_git_repo": is_git,
             "git_root": git_root,
             "sandbox": sandbox,
-            "ephemeral": bool(args.ephemeral),
             "worktree": bool(args.worktree),
             "worktree_status": worktree_status,
             "worktree_path": worktree_path,
@@ -650,6 +691,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             "attempts": 1,
             "rounds": 1 if ok else 0,
             "thread_id": persisted_thread_id,
+            "resumable": bool(persisted_thread_id),
             "exit_code": res["exit_code"],
             "timed_out": res["timed_out"],
             "turn_completed": res["turn_completed"],
@@ -661,6 +703,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             "stderr_path": str(stderr_path),
             "bad_lines": res["bad_lines"],
             "usage": res["usage"],
+            "diagnostics": res["diagnostics"],
             "errors": errors,
         }
         _atomic_write_json(out_dir / "meta.json", meta)
@@ -682,12 +725,6 @@ def cmd_resume(args: argparse.Namespace) -> int:
     with _acquire_dir_lock(out_dir):
         meta_path = out_dir / "meta.json"
         meta, has_meta = _load_meta(meta_path)
-
-        if has_meta and meta.get("ephemeral"):
-            _fail(
-                "Session directory belongs to an --ephemeral run and cannot be resumed; "
-                "use a fresh --out-dir to resume an external thread_id."
-            )
 
         if args.thread_id is not None:
             thread_id = _validate_thread_id(args.thread_id, source="--thread-id")
@@ -787,7 +824,9 @@ def cmd_resume(args: argparse.Namespace) -> int:
         meta["last_stderr_path"] = str(stderr_path)
         meta["last_bad_lines"] = res["bad_lines"]
         meta["last_usage"] = res["usage"]
+        meta["last_diagnostics"] = res["diagnostics"]
         meta["last_errors"] = res["errors"]
+        meta["resumable"] = bool(confirmed_tid or thread_id)
 
         if ok:
             assert confirmed_tid is not None
@@ -795,7 +834,6 @@ def cmd_resume(args: argparse.Namespace) -> int:
             meta["sandbox"] = sandbox
             meta["model"] = model
             meta["effort"] = effort
-            meta["ephemeral"] = False
             if explicit_cwd or "cwd" not in meta:
                 meta["cwd"] = str(cwd)
                 meta["git_status"] = git_status
@@ -816,6 +854,7 @@ def cmd_resume(args: argparse.Namespace) -> int:
                 "sandbox": sandbox,
                 "requested_thread_id": thread_id,
                 "thread_id": confirmed_tid if ok else thread_id,
+                "resumable": bool(confirmed_tid or thread_id),
                 "model": model,
                 "effort": effort,
                 "exit_code": res["exit_code"],
@@ -829,6 +868,7 @@ def cmd_resume(args: argparse.Namespace) -> int:
                 "stderr_path": str(stderr_path),
                 "bad_lines": res["bad_lines"],
                 "usage": res["usage"],
+                "diagnostics": res["diagnostics"],
                 "errors": res["errors"],
             }
         )
@@ -855,7 +895,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--prompt", default=None, help="Inline prompt text (alternative to --brief).")
     p_run.add_argument("--model", default=None, help="Optional model override (defaults to ~/.codex/config.toml).")
     p_run.add_argument("--effort", default=None, choices=EFFORT_CHOICES, help="Optional reasoning effort override.")
-    p_run.add_argument("--ephemeral", action="store_true", help="Run Codex stateless without persisting session state.")
     p_run.add_argument("--worktree", action="store_true", help="Run in a new managed Git worktree.")
     p_run.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SEC, help="Timeout in seconds (0 = none).")
     p_run.set_defaults(func=cmd_run)
